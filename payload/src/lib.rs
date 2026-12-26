@@ -7,10 +7,13 @@ use core::fmt::Write;
 
 use ps5_mcp_core::buf::{write_json_escaped, StackBuf};
 use ps5_mcp_core::http::HttpWriter;
-use ps5_mcp_core::mcp::{send_tool_text, McpServerInfo, McpToolHandler};
-use ps5_mcp_runtime::{run_daemon, DaemonConfig, Ps5McpApp};
+use ps5_mcp_core::mcp::{
+    send_streaming_tool_text_fn, send_tool_text, McpServerInfo, McpToolHandler,
+};
+use ps5_mcp_runtime::{run_daemon, DaemonConfig, Ps5McpApp, RuntimeFirmware};
 use ps5_sysprobe_core::{
-    write_storage_entry_json, StorageEntry, DEFAULT_PORT, MCP_INSTRUCTIONS, MCP_TOOLS_JSON, VERSION,
+    write_storage_entry_json, write_sys_info_json, StorageEntry, SysInfoSnapshot, DEFAULT_PORT,
+    MCP_INSTRUCTIONS, MCP_TOOLS_JSON, VERSION,
 };
 
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
@@ -49,13 +52,13 @@ extern "C" {
 }
 
 struct SysprobeApp {
-    fw_buf: StackBuf<64>,
+    fw: RuntimeFirmware,
 }
 
 impl SysprobeApp {
     const fn new() -> Self {
         Self {
-            fw_buf: StackBuf::new(),
+            fw: RuntimeFirmware::new(),
         }
     }
 }
@@ -85,39 +88,36 @@ impl McpToolHandler for SysprobeApp {
                 } as usize;
                 let os_str = core::str::from_utf8(&os_buf[..os_len.min(os_buf.len())])
                     .unwrap_or("Prospero");
-                let mut out = StackBuf::<512>::new();
-                let _ = out.write_str("{\"ok\":true,\"fw\":\"");
-                write_json_escaped(&mut out, self.fw_buf.as_str());
-                let _ = out.write_str("\",\"os_release\":\"");
-                write_json_escaped(&mut out, os_str);
-                let _ = write!(
-                    out,
-                    "\",\"cpu_count\":{},\"uptime_sec\":{},\"cpu_temp_c\":{},\"soc_temp_c\":{},\"pid\":{},\"uid\":{}}}",
-                    unsafe { ps5_sysprobe_cpu_count() },
-                    unsafe { ps5_sysprobe_uptime_sec() },
-                    unsafe { ps5_sysprobe_cpu_temp() },
-                    unsafe { ps5_sysprobe_soc_temp() },
-                    unsafe { ps5_sysprobe_pid() },
-                    unsafe { ps5_sysprobe_uid() },
-                );
-                send_tool_text(writer, id_raw, out.as_str(), false);
+                let snap = SysInfoSnapshot {
+                    fw: self.firmware_str(),
+                    os_release: os_str,
+                    cpu_count: unsafe { ps5_sysprobe_cpu_count() },
+                    uptime_sec: unsafe { ps5_sysprobe_uptime_sec() },
+                    cpu_temp_c: unsafe { ps5_sysprobe_cpu_temp() },
+                    soc_temp_c: unsafe { ps5_sysprobe_soc_temp() },
+                    pid: unsafe { ps5_sysprobe_pid() },
+                    uid: unsafe { ps5_sysprobe_uid() },
+                };
+                send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+                    write_sys_info_json(&snap, out)
+                });
             }
             "ps5_sys_memory_caps" => {
                 let mut mem = ps5_sys::MemoryInfo::default();
                 let rc = unsafe { ps5_sys::ps5_memory_info_query(&mut mem) };
-                let mut out = StackBuf::<512>::new();
-                let _ = write!(
-                    out,
-                    "{{\"ok\":true,\"query_rc\":{},\"direct_total\":{},\"direct_free\":{},\"direct_largest\":{},\"direct_ranges\":{},\"flexible_configured\":{},\"flexible_available\":{}}}",
-                    rc,
-                    mem.direct_total,
-                    mem.direct_free,
-                    mem.direct_largest,
-                    mem.direct_ranges,
-                    mem.flexible_configured,
-                    mem.flexible_available,
-                );
-                send_tool_text(writer, id_raw, out.as_str(), false);
+                send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+                    write!(
+                        out,
+                        "{{\"ok\":true,\"query_rc\":{},\"direct_total\":{},\"direct_free\":{},\"direct_largest\":{},\"direct_ranges\":{},\"flexible_configured\":{},\"flexible_available\":{}}}",
+                        rc,
+                        mem.direct_total,
+                        mem.direct_free,
+                        mem.direct_largest,
+                        mem.direct_ranges,
+                        mem.flexible_configured,
+                        mem.flexible_available,
+                    )
+                });
             }
             "ps5_sys_storage" => {
                 const MOUNTS: &[(&str, &core::ffi::CStr)] = &[
@@ -127,39 +127,42 @@ impl McpToolHandler for SysprobeApp {
                     ("/mnt/usb1", c"/mnt/usb1"),
                     ("/system_ex", c"/system_ex"),
                 ];
-                let mut out = StackBuf::<1024>::new();
-                let _ = out.write_str("{\"ok\":true,\"mounts\":[");
-                for (i, (label, cpath)) in MOUNTS.iter().enumerate() {
-                    if i > 0 {
-                        let _ = out.write_str(",");
-                    }
+                let mut entries = [StorageEntry::default(); 5];
+                for (i, (_, cpath)) in MOUNTS.iter().enumerate() {
                     let mut st = Ps5StorageStat::default();
                     unsafe { ps5_sysprobe_statvfs(cpath.as_ptr(), &mut st) };
-                    let entry = StorageEntry {
+                    entries[i] = StorageEntry {
                         mounted: st.mounted != 0,
                         total_bytes: st.total_bytes,
                         free_bytes: st.free_bytes,
                     };
-                    write_storage_entry_json(label, &entry, &mut out);
                 }
-                let _ = out.write_str("]}");
-                send_tool_text(writer, id_raw, out.as_str(), false);
+                send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+                    out.write_str("{\"ok\":true,\"mounts\":[")?;
+                    for (i, (label, _)) in MOUNTS.iter().enumerate() {
+                        if i > 0 {
+                            out.write_str(",")?;
+                        }
+                        write_storage_entry_json(label, &entries[i], out)?;
+                    }
+                    out.write_str("]}")
+                });
             }
             "ps5_sys_video_mode" => {
                 let mut vm = Ps5VideoMode::default();
                 unsafe { ps5_sysprobe_video_mode(&mut vm) };
-                let mut out = StackBuf::<384>::new();
-                let _ = write!(
-                    out,
-                    "{{\"ok\":true,\"available\":{},\"error_code\":{},\"width\":{},\"height\":{},\"refresh_hz\":{},\"flags\":{}}}",
-                    vm.available != 0,
-                    vm.error_code,
-                    vm.width,
-                    vm.height,
-                    vm.refresh_hz,
-                    vm.flags,
-                );
-                send_tool_text(writer, id_raw, out.as_str(), false);
+                send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+                    write!(
+                        out,
+                        "{{\"ok\":true,\"available\":{},\"error_code\":{},\"width\":{},\"height\":{},\"refresh_hz\":{},\"flags\":{}}}",
+                        vm.available != 0,
+                        vm.error_code,
+                        vm.width,
+                        vm.height,
+                        vm.refresh_hz,
+                        vm.flags,
+                    )
+                });
             }
             "ps5_sys_loaded_modules" => {
                 const PROBES: &[(&str, &core::ffi::CStr)] = &[
@@ -172,21 +175,21 @@ impl McpToolHandler for SysprobeApp {
                     ("libScePad", c"scePadInit"),
                     ("libSceUserService", c"sceUserServiceInitialize"),
                 ];
-                let mut out = StackBuf::<1024>::new();
-                let _ = write!(
-                    out,
-                    "{{\"ok\":true,\"process_count\":{},\"modules\":[",
-                    unsafe { ps5_sysprobe_proc_count() }
-                );
-                for (i, (mname, sym)) in PROBES.iter().enumerate() {
-                    if i > 0 {
-                        let _ = out.write_str(",");
-                    }
-                    let ok = unsafe { ps5_sysprobe_has_sym(sym.as_ptr()) } != 0;
-                    let _ = write!(out, "{{\"name\":\"{}\",\"available\":{}}}", mname, ok);
+                let proc_count = unsafe { ps5_sysprobe_proc_count() };
+                let mut avail = [false; 8];
+                for (i, (_, sym)) in PROBES.iter().enumerate() {
+                    avail[i] = unsafe { ps5_sysprobe_has_sym(sym.as_ptr()) } != 0;
                 }
-                let _ = out.write_str("]}");
-                send_tool_text(writer, id_raw, out.as_str(), false);
+                send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+                    write!(out, "{{\"ok\":true,\"process_count\":{},\"modules\":[", proc_count)?;
+                    for (i, (mname, _)) in PROBES.iter().enumerate() {
+                        if i > 0 {
+                            out.write_str(",")?;
+                        }
+                        write!(out, "{{\"name\":\"{}\",\"available\":{}}}", mname, avail[i])?;
+                    }
+                    out.write_str("]}")
+                });
             }
             _ => send_tool_text(writer, id_raw, "Unknown tool", true),
         }
@@ -194,19 +197,27 @@ impl McpToolHandler for SysprobeApp {
 }
 
 impl Ps5McpApp for SysprobeApp {
+    fn on_start(&mut self, fw: &str) {
+        self.fw.set(fw);
+    }
+
+    fn firmware_str(&self) -> &str {
+        self.fw.as_str()
+    }
+
     fn status_json(&mut self, fw: &str, out: &mut StackBuf<512>) {
-        self.fw_buf.clear();
-        let _ = self.fw_buf.write_str(fw);
-        let _ = out.write_str("{\"ok\":true,\"name\":\"ps5-sysprobed\",\"version\":\"");
-        let _ = out.write_str(VERSION);
-        let _ = out.write_str("\",\"fw\":\"");
-        write_json_escaped(out, fw);
-        let _ = write!(
-            out,
-            "\",\"cpu_count\":{},\"uptime_sec\":{}}}",
-            unsafe { ps5_sysprobe_cpu_count() },
-            unsafe { ps5_sysprobe_uptime_sec() }
-        );
+        let _ = (|| -> core::fmt::Result {
+            out.write_str("{\"ok\":true,\"name\":\"ps5-sysprobed\",\"version\":\"")?;
+            write_json_escaped(out, VERSION)?;
+            out.write_str("\",\"fw\":\"")?;
+            write_json_escaped(out, fw)?;
+            write!(
+                out,
+                "\",\"cpu_count\":{},\"uptime_sec\":{}}}",
+                unsafe { ps5_sysprobe_cpu_count() },
+                unsafe { ps5_sysprobe_uptime_sec() }
+            )
+        })();
     }
 
     fn web_ui_html(&self) -> Option<&'static str> {

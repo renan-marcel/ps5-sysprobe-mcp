@@ -54,7 +54,14 @@ async def test_ps5_sysprobe_mcp_e2e() -> None:
 
                     info = json.loads((await s.call_tool("ps5_sys_info", {})).content[0].text)
                     assert info["ok"] is True
+                    assert info["fw"] == "FW13.60"
+                    assert info["os_release"] == "11.00-PS5"
                     assert info["cpu_count"] == 16
+                    assert info["cpu_temp_c"] == 52
+                    assert info["soc_temp_c"] is None
+
+                    info2 = json.loads((await s.call_tool("ps5_sys_info", {})).content[0].text)
+                    assert info2["soc_temp_c"] == 49
 
                     mem = json.loads((await s.call_tool("ps5_sys_memory_caps", {})).content[0].text)
                     assert mem["direct_free"] > 0

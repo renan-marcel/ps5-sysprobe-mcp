@@ -12,10 +12,13 @@ use ps5_mcp_core::http::{
 };
 use ps5_mcp_core::mcp::{handle_mcp_http, send_tool_text, McpServerInfo, McpToolHandler};
 use ps5_sysprobe_core::{
-    write_storage_entry_json, StorageEntry, MCP_INSTRUCTIONS, MCP_TOOLS_JSON, VERSION,
+    write_storage_entry_json, write_sys_info_json, StorageEntry, SysInfoSnapshot,
+    MCP_INSTRUCTIONS, MCP_TOOLS_JSON, VERSION,
 };
 
-struct MockSysprobe;
+struct MockSysprobe {
+    calls: u32,
+}
 
 impl McpToolHandler for MockSysprobe {
     fn server_info(&self) -> McpServerInfo {
@@ -35,12 +38,22 @@ impl McpToolHandler for MockSysprobe {
         writer: &mut W,
     ) {
         match name {
-            "ps5_sys_info" => send_tool_text(
-                writer,
-                id_raw,
-                r#"{"ok":true,"fw":"14.42","cpu_count":16,"uptime_sec":3600,"cpu_temp_c":52,"soc_temp_c":49,"os":"FreeBSD-PS5"}"#,
-                false,
-            ),
+            "ps5_sys_info" => {
+                self.calls += 1;
+                let mut b = StackBuf::<512>::new();
+                let snap = SysInfoSnapshot {
+                    fw: "FW13.60",
+                    os_release: "11.00-PS5",
+                    cpu_count: 16,
+                    uptime_sec: 3600,
+                    cpu_temp_c: 52,
+                    soc_temp_c: if (self.calls & 1) == 1 { -1 } else { 49 },
+                    pid: 111,
+                    uid: 0,
+                };
+                write_sys_info_json(&snap, &mut b).unwrap();
+                send_tool_text(writer, id_raw, b.as_str(), false);
+            }
             "ps5_sys_memory_caps" => send_tool_text(
                 writer,
                 id_raw,
@@ -49,7 +62,7 @@ impl McpToolHandler for MockSysprobe {
             ),
             "ps5_sys_storage" => {
                 let mut b = StackBuf::<512>::new();
-                let _ = core::fmt::Write::write_str(&mut b, "{\"ok\":true,\"mounts\":[");
+                core::fmt::Write::write_str(&mut b, "{\"ok\":true,\"mounts\":[").unwrap();
                 write_storage_entry_json(
                     "/data",
                     &StorageEntry {
@@ -58,8 +71,9 @@ impl McpToolHandler for MockSysprobe {
                         free_bytes: 300_000_000_000,
                     },
                     &mut b,
-                );
-                let _ = core::fmt::Write::write_str(&mut b, "]}");
+                )
+                .unwrap();
+                core::fmt::Write::write_str(&mut b, "]}").unwrap();
                 send_tool_text(writer, id_raw, b.as_str(), false);
             }
             "ps5_sys_video_mode" => send_tool_text(
@@ -89,7 +103,7 @@ fn main() {
     println!("READY {port}");
     let _ = std::io::stdout().flush();
     let start = Instant::now();
-    let mut handler = MockSysprobe;
+    let mut handler = MockSysprobe { calls: 0 };
 
     for stream in listener.incoming().flatten() {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));

@@ -23,7 +23,8 @@ RUN set -eu; \
     bash /tree/platform/tools/setup-sdk.sh /opt/sdk "$SDK_REF" /tmp/sdk-cache; \
     rm -rf /tmp/sdk.tar /tmp/sdk-cache
 
-RUN git clone --depth 1 --branch v0.1.0 https://github.com/renan-marcel/ps5-mcp-core.git /tmp/ps5-mcp-core
+RUN git clone https://github.com/renan-marcel/ps5-mcp-core.git /tmp/ps5-mcp-core && \
+    git -C /tmp/ps5-mcp-core checkout f32d72c6ebf0404e5d3d7cbcafe24a5297d14ea1
 
 COPY Cargo.toml ./
 COPY crates/ ./crates/
