@@ -32,11 +32,24 @@ struct Ps5StorageStat {
 #[derive(Default)]
 struct Ps5VideoMode {
     available: i32,
+    stage: i32,
     error_code: i32,
+    loaded_on_demand: i32,
     width: u32,
     height: u32,
     refresh_hz: u32,
     flags: u32,
+}
+
+fn video_stage_str(stage: i32) -> &'static str {
+    match stage {
+        0 => "ok",
+        1 => "module_load",
+        2 => "symbol",
+        3 => "open",
+        4 => "query",
+        _ => "unknown",
+    }
 }
 
 extern "C" {
@@ -49,7 +62,7 @@ extern "C" {
     fn ps5_sysprobe_osrelease(buf: *mut c_char, cap: u32) -> u32;
     fn ps5_sysprobe_statvfs(path: *const c_char, out: *mut Ps5StorageStat);
     fn ps5_sysprobe_video_mode(out: *mut Ps5VideoMode);
-    fn ps5_sysprobe_has_sym(sym_name: *const c_char) -> i32;
+    fn ps5_sysprobe_is_module_loaded(soname: *const c_char, sym_name: *const c_char) -> i32;
     fn ps5_sysprobe_proc_count() -> u32;
 }
 
@@ -157,12 +170,18 @@ impl McpToolHandler for SysprobeApp {
             "ps5_sys_video_mode" => {
                 let mut vm = Ps5VideoMode::default();
                 unsafe { ps5_sysprobe_video_mode(&mut vm) };
+                let fw = self.firmware_str();
                 send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+                    out.write_str("{\"ok\":true,\"fw\":\"")?;
+                    write_json_escaped(out, fw)?;
                     write!(
                         out,
-                        "{{\"ok\":true,\"available\":{},\"error_code\":{},\"width\":{},\"height\":{},\"refresh_hz\":{},\"flags\":{}}}",
+                        "\",\"available\":{},\"stage\":\"{}\",\"loaded_on_demand\":{},\"error_code\":{},\"error_code_hex\":\"0x{:08x}\",\"width\":{},\"height\":{},\"refresh_hz\":{},\"flags\":{}}}",
                         vm.available != 0,
+                        video_stage_str(vm.stage),
+                        vm.loaded_on_demand != 0,
                         vm.error_code,
+                        vm.error_code as u32,
                         vm.width,
                         vm.height,
                         vm.refresh_hz,
@@ -171,28 +190,30 @@ impl McpToolHandler for SysprobeApp {
                 });
             }
             "ps5_sys_loaded_modules" => {
-                const PROBES: &[(&str, &core::ffi::CStr)] = &[
-                    ("libkernel", c"sceKernelGetDirectMemorySize"),
-                    ("libSceSysmodule", c"sceSysmoduleLoadModule"),
-                    ("libSceVideoOut", c"sceVideoOutOpen"),
-                    ("libSceAudioIn", c"sceAudioInOpen"),
-                    ("libSceAudioOut", c"sceAudioOutOpen"),
-                    ("libSceAvcap2", c"sceAvcap2Initialize"),
-                    ("libScePad", c"scePadInit"),
-                    ("libSceUserService", c"sceUserServiceInitialize"),
+                const PROBES: &[(&str, &core::ffi::CStr, &core::ffi::CStr)] = &[
+                    ("libkernel", c"libkernel_sys.sprx", c"sceKernelGetDirectMemorySize"),
+                    ("libSceSysmodule", c"libSceSysmodule.sprx", c"sceSysmoduleLoadModule"),
+                    ("libSceVideoOut", c"libSceVideoOut.sprx", c"sceVideoOutOpen"),
+                    ("libSceAudioIn", c"libSceAudioIn.sprx", c"sceAudioInOpen"),
+                    ("libSceAudioOut", c"libSceAudioOut.sprx", c"sceAudioOutOpen"),
+                    ("libSceAvcap2", c"libSceAvcap2.sprx", c"sceAvcap2Initialize"),
+                    ("libScePad", c"libScePad.sprx", c"scePadInit"),
+                    ("libSceUserService", c"libSceUserService.sprx", c"sceUserServiceInitialize"),
                 ];
                 let proc_count = unsafe { ps5_sysprobe_proc_count() };
-                let mut avail = [false; 8];
-                for (i, (_, sym)) in PROBES.iter().enumerate() {
-                    avail[i] = unsafe { ps5_sysprobe_has_sym(sym.as_ptr()) } != 0;
+                let mut loaded = [false; 8];
+                for (i, (_, soname, sym)) in PROBES.iter().enumerate() {
+                    loaded[i] = unsafe {
+                        ps5_sysprobe_is_module_loaded(soname.as_ptr(), sym.as_ptr())
+                    } != 0;
                 }
                 send_streaming_tool_text_fn(writer, id_raw, false, |out| {
-                    write!(out, "{{\"ok\":true,\"process_count\":{},\"modules\":[", proc_count)?;
-                    for (i, (mname, _)) in PROBES.iter().enumerate() {
+                    write!(out, "{{\"ok\":true,\"side_effect_free\":true,\"process_count\":{},\"modules\":[", proc_count)?;
+                    for (i, (mname, _, _)) in PROBES.iter().enumerate() {
                         if i > 0 {
                             out.write_str(",")?;
                         }
-                        write!(out, "{{\"name\":\"{}\",\"available\":{}}}", mname, avail[i])?;
+                        write!(out, "{{\"name\":\"{}\",\"loaded\":{},\"available\":{}}}", mname, loaded[i], loaded[i])?;
                     }
                     out.write_str("]}")
                 });

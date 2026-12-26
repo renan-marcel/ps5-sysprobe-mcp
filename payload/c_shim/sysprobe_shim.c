@@ -6,6 +6,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <ps5/kernel.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -41,6 +42,13 @@ typedef int (*vo_res_fn_t)(int32_t handle, SceVideoOutResolutionStatus *status);
 #define PS5_MOUNT_CAPACITY_ERROR 2
 #define PS5_MOUNT_STAT_ERROR     3
 
+/* Diagnostic stage codes for on-demand libSceVideoOut probing (1A). */
+#define PS5_VO_STAGE_OK          0
+#define PS5_VO_STAGE_MODULE_LOAD 1
+#define PS5_VO_STAGE_SYMBOL      2
+#define PS5_VO_STAGE_OPEN        3
+#define PS5_VO_STAGE_QUERY       4
+
 typedef struct {
     int32_t mounted;
     int32_t state;
@@ -51,7 +59,9 @@ typedef struct {
 
 typedef struct {
     int32_t available;
+    int32_t stage;
     int32_t error_code;
+    int32_t loaded_on_demand;
     uint32_t width;
     uint32_t height;
     uint32_t refresh_hz;
@@ -120,14 +130,6 @@ static int is_usb_mount_path(const char *path) {
            strcmp(path, "/mnt/usb3") == 0;
 }
 
-/*
- * Shared POSIX st_dev mount probe:
- * - For USB paths (/mnt/usb0..3), compares stat(parent_dir).st_dev vs stat(path).st_dev.
- *   Same st_dev => empty mountpoint (PS5_MOUNT_UNMOUNTED, mounted=0).
- *   Different st_dev => distinct filesystem mounted; then queries statvfs for capacity.
- * - For internal volumes (/data, /user, /system_ex), checks stat(path) + statvfs(path).
- * - Never uses size heuristics.
- */
 void ps5_sysprobe_probe_mount_with_parent(
     const char *parent_dir,
     const char *path,
@@ -203,29 +205,61 @@ void ps5_sysprobe_statvfs(const char *path, Ps5StorageStat *out) {
     ps5_sysprobe_probe_mount_with_parent(is_usb ? "/mnt" : NULL, path, is_usb, out);
 }
 
+/*
+ * On-demand VideoOut resolution probe using PS5_PayloadSDK's crt/rtld_sprx.c
+ * (dlopen knows libSceVideoOut.sprx -> 0x80000022 and tracks unload_on_close so
+ * dlclose ONLY unloads if this component loaded it).
+ * Resolves strictly within libSceVideoOut.sprx and preserves exact stage & native rc.
+ */
 void ps5_sysprobe_video_mode(Ps5VideoMode *out) {
     memset(out, 0, sizeof(*out));
-    vo_open_t fn_open = (vo_open_t)dlsym(RTLD_DEFAULT, "sceVideoOutOpen");
-    vo_close_t fn_close = (vo_close_t)dlsym(RTLD_DEFAULT, "sceVideoOutClose");
-    vo_res_fn_t fn_res = (vo_res_fn_t)dlsym(RTLD_DEFAULT, "sceVideoOutGetResolutionStatus");
-    if (!fn_open || !fn_close || !fn_res) {
-        out->error_code = -1;
+
+    uint32_t existing_handle = 0;
+    int already_loaded =
+        (kernel_dynlib_handle(-1, "libSceVideoOut.sprx", &existing_handle) == 0 &&
+         existing_handle != 0);
+    out->loaded_on_demand = already_loaded ? 0 : 1;
+
+    void *mod = dlopen("libSceVideoOut.sprx", RTLD_LAZY);
+    if (!mod) {
+        out->stage = PS5_VO_STAGE_MODULE_LOAD;
+        out->error_code = -ENOENT;
         return;
     }
+
+    vo_open_t fn_open = (vo_open_t)dlsym(mod, "sceVideoOutOpen");
+    vo_close_t fn_close = (vo_close_t)dlsym(mod, "sceVideoOutClose");
+    vo_res_fn_t fn_res = (vo_res_fn_t)dlsym(mod, "sceVideoOutGetResolutionStatus");
+    if (!fn_open || !fn_close || !fn_res) {
+        dlclose(mod);
+        out->stage = PS5_VO_STAGE_SYMBOL;
+        out->error_code = -ENOSYS;
+        return;
+    }
+
     int32_t handle = fn_open(0xFF, 0, 0, NULL);
     if (handle < 0) {
+        dlclose(mod);
+        out->stage = PS5_VO_STAGE_OPEN;
         out->error_code = handle;
         return;
     }
+
     SceVideoOutResolutionStatus st;
     memset(&st, 0, sizeof(st));
     int rc = fn_res(handle, &st);
     fn_close(handle);
+    dlclose(mod);
+
     if (rc != 0) {
+        out->stage = PS5_VO_STAGE_QUERY;
         out->error_code = rc;
         return;
     }
+
     out->available = 1;
+    out->stage = PS5_VO_STAGE_OK;
+    out->error_code = 0;
     out->width = st.full_width;
     out->height = st.full_height;
     out->flags = (uint32_t)st.flags;
@@ -238,9 +272,21 @@ void ps5_sysprobe_video_mode(Ps5VideoMode *out) {
     }
 }
 
-int32_t ps5_sysprobe_has_sym(const char *sym_name) {
-    if (!sym_name) return 0;
-    return dlsym(RTLD_DEFAULT, sym_name) != NULL ? 1 : 0;
+/*
+ * Side-effect-free inspection: checks ONLY already-loaded modules in this
+ * process without calling dlopen/sceSysmoduleLoadModuleInternal.
+ */
+int32_t ps5_sysprobe_is_module_loaded(const char *soname, const char *sym_name) {
+    if (soname && soname[0]) {
+        uint32_t h = 0;
+        if (kernel_dynlib_handle(-1, soname, &h) == 0 && h != 0) {
+            return 1;
+        }
+    }
+    if (sym_name && sym_name[0]) {
+        return dlsym(RTLD_DEFAULT, sym_name) != NULL ? 1 : 0;
+    }
+    return 0;
 }
 
 uint32_t ps5_sysprobe_proc_count(void) {
