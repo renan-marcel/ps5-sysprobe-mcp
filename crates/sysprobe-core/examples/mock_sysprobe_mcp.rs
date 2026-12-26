@@ -12,7 +12,7 @@ use ps5_mcp_core::http::{
 };
 use ps5_mcp_core::mcp::{handle_mcp_http, send_tool_text, McpServerInfo, McpToolHandler};
 use ps5_sysprobe_core::{
-    write_storage_entry_json, write_sys_info_json, StorageEntry, SysInfoSnapshot,
+    write_storage_entry_json, write_sys_info_json, MountState, StorageEntry, SysInfoSnapshot,
     MCP_INSTRUCTIONS, MCP_TOOLS_JSON, VERSION,
 };
 
@@ -61,18 +61,35 @@ impl McpToolHandler for MockSysprobe {
                 false,
             ),
             "ps5_sys_storage" => {
-                let mut b = StackBuf::<512>::new();
+                let mut b = StackBuf::<1024>::new();
                 core::fmt::Write::write_str(&mut b, "{\"ok\":true,\"mounts\":[").unwrap();
                 write_storage_entry_json(
                     "/data",
                     &StorageEntry {
                         mounted: true,
+                        state: MountState::Mounted,
+                        error_errno: 0,
                         total_bytes: 600_000_000_000,
                         free_bytes: 300_000_000_000,
                     },
                     &mut b,
                 )
                 .unwrap();
+                for usb in ["/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3"] {
+                    core::fmt::Write::write_str(&mut b, ",").unwrap();
+                    write_storage_entry_json(
+                        usb,
+                        &StorageEntry {
+                            mounted: false,
+                            state: MountState::Unmounted,
+                            error_errno: 0,
+                            total_bytes: 0,
+                            free_bytes: 0,
+                        },
+                        &mut b,
+                    )
+                    .unwrap();
+                }
                 core::fmt::Write::write_str(&mut b, "]}").unwrap();
                 send_tool_text(writer, id_raw, b.as_str(), false);
             }

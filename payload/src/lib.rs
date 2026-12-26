@@ -12,8 +12,8 @@ use ps5_mcp_core::mcp::{
 };
 use ps5_mcp_runtime::{run_daemon, DaemonConfig, Ps5McpApp, RuntimeFirmware};
 use ps5_sysprobe_core::{
-    write_storage_entry_json, write_sys_info_json, StorageEntry, SysInfoSnapshot, DEFAULT_PORT,
-    MCP_INSTRUCTIONS, MCP_TOOLS_JSON, VERSION,
+    write_storage_entry_json, write_sys_info_json, MountState, StorageEntry, SysInfoSnapshot,
+    DEFAULT_PORT, MCP_INSTRUCTIONS, MCP_TOOLS_JSON, VERSION,
 };
 
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
@@ -22,6 +22,8 @@ const WEB_UI_HTML: &str = include_str!("web_ui.html");
 #[derive(Default)]
 struct Ps5StorageStat {
     mounted: i32,
+    state: i32,
+    error_errno: i32,
     total_bytes: u64,
     free_bytes: u64,
 }
@@ -125,14 +127,18 @@ impl McpToolHandler for SysprobeApp {
                     ("/user", c"/user"),
                     ("/mnt/usb0", c"/mnt/usb0"),
                     ("/mnt/usb1", c"/mnt/usb1"),
+                    ("/mnt/usb2", c"/mnt/usb2"),
+                    ("/mnt/usb3", c"/mnt/usb3"),
                     ("/system_ex", c"/system_ex"),
                 ];
-                let mut entries = [StorageEntry::default(); 5];
+                let mut entries = [StorageEntry::default(); 7];
                 for (i, (_, cpath)) in MOUNTS.iter().enumerate() {
                     let mut st = Ps5StorageStat::default();
                     unsafe { ps5_sysprobe_statvfs(cpath.as_ptr(), &mut st) };
                     entries[i] = StorageEntry {
                         mounted: st.mounted != 0,
+                        state: MountState::from_c(st.state),
+                        error_errno: st.error_errno,
                         total_bytes: st.total_bytes,
                         free_bytes: st.free_bytes,
                     };

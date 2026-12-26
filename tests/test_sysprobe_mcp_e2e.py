@@ -68,6 +68,10 @@ async def test_ps5_sysprobe_mcp_e2e() -> None:
 
                     sto = json.loads((await s.call_tool("ps5_sys_storage", {})).content[0].text)
                     assert sto["mounts"][0]["path"] == "/data"
+                    assert sto["mounts"][0]["status"] == "mounted"
+                    usb_paths = [m["path"] for m in sto["mounts"] if m["path"].startswith("/mnt/usb")]
+                    assert usb_paths == ["/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3"]
+                    assert all(m["mounted"] is False and m["status"] == "unmounted" for m in sto["mounts"] if m["path"].startswith("/mnt/usb"))
 
                     vm = json.loads((await s.call_tool("ps5_sys_video_mode", {})).content[0].text)
                     assert vm["ok"] is True

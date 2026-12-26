@@ -15,14 +15,45 @@ pub const MCP_INSTRUCTIONS: &str = "Native no_std Rust PS5 hardware capability p
 pub const MCP_TOOLS_JSON: &str = r#"[
 {"name":"ps5_sys_info","description":"Returns exact PS5 firmware version (fw, initialized on daemon start), separate OS release (os_release), CPU count, kernel uptime, CPU/SoC temperatures in C (null when sensor is unavailable), and process UID/PID.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{}}},
 {"name":"ps5_sys_memory_caps","description":"Queries real direct and flexible memory pools using PS5_PayloadSDK ps5_memory_info_query (total, free, largest contiguous free range, and range count).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{}}},
-{"name":"ps5_sys_storage","description":"Probes key PS5 filesystems (/data, /user, /mnt/usb0, /mnt/usb1, /system_ex) returning mount state, total bytes, free bytes, and usage percentage.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{}}},
+{"name":"ps5_sys_storage","description":"Probes key PS5 filesystems (/data, /user, /mnt/usb0..usb3, /system_ex). USB paths compare st_dev against /mnt to distinguish empty mountpoints (unmounted), mounted volumes, stat errors, and capacity read failures.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{}}},
 {"name":"ps5_sys_video_mode","description":"Probes libSceVideoOut resolution/refresh status via dynamic symbol resolution (with guaranteed immediate handle close).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{}}},
 {"name":"ps5_sys_loaded_modules","description":"Probes availability of key PS5 system modules (libkernel, libSceSysmodule, libSceVideoOut, libSceAudioIn, libSceAudioOut, libSceAvcap2, libScePad, libSceUserService) and total active process count.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{}}}
 ]"#;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MountState {
+    #[default]
+    Unmounted,
+    Mounted,
+    CapacityError,
+    StatError,
+}
+
+impl MountState {
+    pub const fn from_c(code: i32) -> Self {
+        match code {
+            0 => Self::Unmounted,
+            1 => Self::Mounted,
+            2 => Self::CapacityError,
+            _ => Self::StatError,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unmounted => "unmounted",
+            Self::Mounted => "mounted",
+            Self::CapacityError => "capacity_error",
+            Self::StatError => "stat_error",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StorageEntry {
     pub mounted: bool,
+    pub state: MountState,
+    pub error_errno: i32,
     pub total_bytes: u64,
     pub free_bytes: u64,
 }
@@ -88,8 +119,10 @@ pub fn write_storage_entry_json<W: Write + ?Sized>(
     write_json_escaped(out, path)?;
     write!(
         out,
-        "\",\"mounted\":{},\"total_bytes\":{},\"free_bytes\":{},\"used_bytes\":{},\"used_pct\":{}}}",
+        "\",\"mounted\":{},\"status\":\"{}\",\"error_errno\":{},\"total_bytes\":{},\"free_bytes\":{},\"used_bytes\":{},\"used_pct\":{}}}",
         entry.mounted,
+        entry.state.as_str(),
+        entry.error_errno,
         entry.total_bytes,
         entry.free_bytes,
         entry.used_bytes(),
@@ -106,6 +139,8 @@ mod tests {
     fn storage_entry_pct_and_json() {
         let e = StorageEntry {
             mounted: true,
+            state: MountState::Mounted,
+            error_errno: 0,
             total_bytes: 1_000_000,
             free_bytes: 250_000,
         };
@@ -114,6 +149,29 @@ mod tests {
         let mut buf = StackBuf::<256>::new();
         write_storage_entry_json("/data", &e, &mut buf).unwrap();
         assert!(buf.as_str().contains("\"used_pct\":75"));
+        assert!(buf.as_str().contains("\"status\":\"mounted\""));
+
+        buf.clear();
+        let u = StorageEntry {
+            mounted: false,
+            state: MountState::Unmounted,
+            error_errno: 0,
+            total_bytes: 0,
+            free_bytes: 0,
+        };
+        write_storage_entry_json("/mnt/usb0", &u, &mut buf).unwrap();
+        assert!(buf.as_str().contains("\"mounted\":false,\"status\":\"unmounted\""));
+
+        buf.clear();
+        let cap_err = StorageEntry {
+            mounted: true,
+            state: MountState::CapacityError,
+            error_errno: 5,
+            total_bytes: 0,
+            free_bytes: 0,
+        };
+        write_storage_entry_json("/mnt/usb1", &cap_err, &mut buf).unwrap();
+        assert!(buf.as_str().contains("\"mounted\":true,\"status\":\"capacity_error\",\"error_errno\":5"));
     }
 
     #[test]
